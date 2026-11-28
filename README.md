@@ -22,6 +22,8 @@ VINS odometry -> xy_position_controller -> px4_imu_node -> PX4
 
 The launcher assumes this repository is deployed at `/root/xu_drone/live` inside the `vins_pi` container. `start_xy_navigation.sh` sets the map path to `navigation_map/xu_use.yaml` under that directory. Override it with `MAP_YAML=/path/to/map.yaml` when needed.
 
+`start_vins_pi.sh` is the existing full-stack launcher, not a standalone VINS distribution. It expects the container's existing `/root/catkin_ws/src/VINS-Fusion`, camera/ROS packages, PX4 device, and companion live helpers such as `fc_ping.py`, `emitter_guard.py`, `wait_fc_then_start_imu.sh`, and `vins_diag_relay.py`. Deploy this repository alongside that established runtime, or run `start_xy_navigation.sh` directly after the VINS/PX4 stack is already up.
+
 ## Start
 
 Inside the container:
