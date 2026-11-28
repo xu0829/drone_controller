@@ -46,7 +46,7 @@ class XYPositionController:
             "/drone/xy_goal_world", PointStamped, queue_size=10)
         self.px4_target_pub = rospy.Publisher(
             "/px4/xy_position_target", PointStamped,
-            queue_size=1, latch=True)
+            queue_size=1)
         rospy.Subscriber(self.odom_topic, Odometry, self._on_odom,
                          queue_size=20)
         rospy.Subscriber("/initialpose", PoseWithCovarianceStamped,
