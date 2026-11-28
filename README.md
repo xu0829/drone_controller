@@ -1,0 +1,74 @@
+# Drone Controller
+
+ROS Noetic runtime for the Orange Pi XY navigation path:
+
+```text
+VINS odometry -> xy_position_controller -> px4_imu_node -> PX4
+                         ^
+              Foxglove /initialpose and /drone/xy_goal
+```
+
+## Contents
+
+- `map_publisher.py`: publishes the checked-in YAML/PGM map as latched `/map`.
+- `xy_position_controller.py`: tracks VINS state, maps `map` goals into `world`, and publishes diagnostics plus a `px4_ned` target.
+- `px4_imu_node.py`: existing serial owner with the opt-in MAVLink XY setpoint stream.
+- `start_xy_navigation.sh`: starts the map and controller nodes. PX4 output is disabled by default.
+- `start_vins_pi.sh`: the full Orange Pi/VINS launcher with navigation readiness checks.
+- `navigation_map/`: the map YAML and PGM referenced by the publisher.
+
+## Install location
+
+The launcher assumes this repository is deployed at `/root/xu_drone/live` inside the `vins_pi` container. `start_xy_navigation.sh` sets the map path to `navigation_map/xu_use.yaml` under that directory. Override it with `MAP_YAML=/path/to/map.yaml` when needed.
+
+## Start
+
+Inside the container:
+
+```bash
+source /opt/ros/noetic/setup.bash
+bash /root/xu_drone/live/start_vins_pi.sh
+```
+
+The launcher starts `map_publisher.py` and `xy_position_controller.py`, then checks `/map` and the `/drone/xy_goal` subscription. The controller requires fresh VINS odometry and PX4 local position data before accepting a goal.
+
+## Frames and topics
+
+- VINS `/vins_estimator/odometry` is the `world` pose.
+- `/px4/local_position_ned` and `/px4/xy_position_target` use `px4_ned` (`x=north`, `y=east`, `z=down`).
+- Publish `/initialpose` as `geometry_msgs/PoseWithCovarianceStamped` with `header.frame_id: map` to establish or replace the `map -> world` anchor.
+- Publish `/drone/xy_goal` as `geometry_msgs/PointStamped`. Use `frame_id: world` for direct world coordinates or `frame_id: map` after publishing `/initialpose`. The goal z value is ignored; the controller holds the current VINS height captured when the goal is accepted.
+- Inspect `/drone/xy_error`, `/drone/xy_goal_world`, `/drone/xy_hold_target`, and `/px4/xy_position_target` in Foxglove.
+
+Example world goal:
+
+```bash
+rostopic pub -r 10 /drone/xy_goal geometry_msgs/PointStamped \
+  "{header: {frame_id: 'world'}, point: {x: 1.0, y: 1.0, z: 0.0}}"
+```
+
+## PX4 output safety switch
+
+`px4_imu_node.py` is the only process that writes MAVLink. Its XY position stream is disabled by default:
+
+```bash
+rosparam set /px4_imu/enable_xy_setpoint_stream false
+```
+
+After confirming the topics and coordinate frames, an operator may explicitly enable forwarding:
+
+```bash
+rosparam set /px4_imu/enable_xy_setpoint_stream true
+```
+
+This does not arm, take off, or change flight mode. It only forwards the latest valid `px4_ned` position target at up to about 20 Hz. Invalid goals and stale state are rejected or suppressed; the previous valid goal is retained in memory.
+
+## Diagnostics
+
+From the host, the existing diagnostic script can inspect the ROS and PX4 link:
+
+```bash
+bash /home/xu/Documents/Codex/2026-11-26/q/outputs/run_xy_px4_diag.sh
+```
+
+The repository does not include flight logs, credentials, backup scripts, or a claim of flight-safety validation. Test actual motion only under the project's established operator procedure.
