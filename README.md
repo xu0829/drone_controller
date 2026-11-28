@@ -13,6 +13,7 @@ VINS odometry -> xy_position_controller -> px4_imu_node -> PX4
 - `map_publisher.py`: publishes the checked-in YAML/PGM map as latched `/map`.
 - `xy_position_controller.py`: tracks VINS state, maps `map` goals into `world`, and publishes diagnostics plus a `px4_ned` target.
 - `px4_imu_node.py`: existing serial owner with the opt-in MAVLink XY setpoint stream.
+- `imu_clock_mapper.py`, `vision_uplink.py`, `vision_timestamp.py`, `px4_nsh_bridge.py`, and `px4_live.py`: same-directory runtime helpers required by the serial owner and coordinate conversion.
 - `start_xy_navigation.sh`: starts the map and controller nodes. PX4 output is disabled by default.
 - `start_vins_pi.sh`: the full Orange Pi/VINS launcher with navigation readiness checks.
 - `navigation_map/`: the map YAML and PGM referenced by the publisher.

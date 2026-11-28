@@ -189,20 +189,24 @@ class XYPositionController:
             z_hold = self.z_hold
             px4_target = self.px4_target
             anchor = self.map_anchor
-            if (anchor is None or current is None or
-                    time.time() - self.current_wall > self.max_odom_age):
+            now_wall = time.time()
+            if (current is None or now_wall - self.current_wall > self.max_odom_age or
+                    self.px4_current is None or
+                    now_wall - self.px4_wall > self.max_odom_age):
                 return
-            have_goal = goal is not None and z_hold is not None
+            have_goal = (goal is not None and z_hold is not None and
+                         px4_target is not None)
 
         now = rospy.Time.now()
-        mx, my, wx0, wy0, theta = anchor
-        c, s = math.cos(theta), math.sin(theta)
-        tx = wx0 - c * mx + s * my
-        ty = wy0 - s * mx - c * my
-        self.tf_broadcaster.sendTransform(
-            (tx, ty, 0.0), (0.0, 0.0, math.sin(theta / 2.0),
-                            math.cos(theta / 2.0)),
-            now, "map", self.world_frame)
+        if anchor is not None:
+            mx, my, wx0, wy0, theta = anchor
+            c, s = math.cos(theta), math.sin(theta)
+            tx = wx0 - c * mx + s * my
+            ty = wy0 - s * mx - c * my
+            self.tf_broadcaster.sendTransform(
+                (tx, ty, 0.0), (0.0, 0.0, math.sin(theta / 2.0),
+                                math.cos(theta / 2.0)),
+                now, "map", self.world_frame)
 
         if not have_goal:
             return

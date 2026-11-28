@@ -69,18 +69,31 @@ except Exception as _e:  # noqa: BLE001
     Px4NshBridge = None
     print('[imu] px4_nsh_bridge 加载失败（IMU 不受影响）: %s' % _e, file=sys.stderr)
 
-PUB_TOPIC = rospy.get_param('~topic', '/imu')
-FRAME_ID = rospy.get_param('~frame_id', 'imu')
-PORT = sys.argv[1] if len(sys.argv) > 1 else rospy.get_param('~port', '/dev/ttyACM0')
-BAUD = int(sys.argv[2]) if len(sys.argv) > 2 else int(rospy.get_param('~baud', 115200))
+PUB_TOPIC = '/imu'
+FRAME_ID = 'imu'
+PORT = sys.argv[1] if len(sys.argv) > 1 else '/dev/ttyACM0'
+BAUD = int(sys.argv[2]) if len(sys.argv) > 2 else 115200
 # PX4 HIGHRES_IMU request is deliberately fixed at 150 Hz for this vehicle.
 # Do not let a stale ROS parameter silently turn this into 50/200 Hz.
 RATE_HZ = 150.0
-CLOCK_MODE = os.environ.get('IMU_CLOCK_MODE', rospy.get_param('~clock_mode', 'slow'))
+CLOCK_MODE = os.environ.get('IMU_CLOCK_MODE', 'slow')
 
 # HIGHRES_IMU = 105；150Hz = 6666us
 MSG_ID_HIGHRES_IMU = 105
 INTERVAL_US = int(1e6 / RATE_HZ)
+
+
+def _load_ros_params():
+    """Resolve private ROS parameters after the node has initialized."""
+    global PUB_TOPIC, FRAME_ID, PORT, BAUD, CLOCK_MODE
+    PUB_TOPIC = rospy.get_param('~topic', PUB_TOPIC)
+    FRAME_ID = rospy.get_param('~frame_id', FRAME_ID)
+    if len(sys.argv) <= 1:
+        PORT = rospy.get_param('~port', PORT)
+    if len(sys.argv) <= 2:
+        BAUD = int(rospy.get_param('~baud', BAUD))
+    CLOCK_MODE = os.environ.get('IMU_CLOCK_MODE',
+                                rospy.get_param('~clock_mode', CLOCK_MODE))
 
 
 class Px4ImuNode:
@@ -97,6 +110,7 @@ class Px4ImuNode:
         self.lock = threading.Lock()
         self._stop = threading.Event()
         self.xy_target = None
+        self.xy_target_wall = 0.0
         self.xy_last_send = 0.0
         self.xy_last_param_check = 0.0
         self.xy_output_enabled = False
@@ -146,6 +160,7 @@ class Px4ImuNode:
             return
         with self.lock:
             self.xy_target = target
+            self.xy_target_wall = time.monotonic()
 
     def _tick_xy_position_target(self):
         """Only the serial owner sends PX4 setpoints; sending is opt-in and off by default."""
@@ -161,7 +176,9 @@ class Px4ImuNode:
             return
         with self.lock:
             target = self.xy_target
-        if target is None or now - self.xy_last_send < 0.05:
+            target_wall = self.xy_target_wall
+        if (target is None or now - target_wall > 0.5 or
+                now - self.xy_last_send < 0.05):
             return
         try:
             type_mask = 0b0000110111111000  # position only; ignore velocity/accel/yaw
@@ -382,6 +399,7 @@ class Px4ImuNode:
 
 def main():
     rospy.init_node('px4_imu', anonymous=False)
+    _load_ros_params()
     rospy.loginfo('IMU 时钟映射模式 = %s', CLOCK_MODE)
     node = Px4ImuNode()
 
