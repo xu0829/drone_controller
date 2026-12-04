@@ -51,7 +51,7 @@ mkdir -p /root/calib_data/vins_output/pose_graph
 cleanup() {
   echo
   echo "[launcher] 收到停止信号，优雅关闭中（全程 SIGINT，不用 kill -9）..."
-  for pat in emitter_guard vins_diag_relay vins_node px4_imu_node wait_fc_then_start foxglove_bridge map_publisher xy_position_controller; do
+  for pat in emitter_guard vins_diag_relay vins_node px4_imu_node wait_fc_then_start foxglove_bridge map_publisher xy_position_controller offboard_mission; do
     pkill -INT -f "$pat" 2>/dev/null
   done
   pkill -INT -f "roslaunch realsense2_camera" 2>/dev/null
@@ -90,7 +90,8 @@ stop_stale_stack() {
   local pat
   for pat in "[v]ins_node" "[v]ins_diag_relay" "[f]oxglove_bridge" \
              "[p]x4_imu_node" "[w]ait_fc_then_start_imu" \
-             "[m]ap_publisher.py" "[x]y_position_controller.py"; do
+             "[m]ap_publisher.py" "[x]y_position_controller.py" \
+             "[o]ffboard_mission.py"; do
     pkill -INT -f "$pat" 2>/dev/null && echo "  已通知残留进程退出：$pat"
   done
   # 等它们真的走干净（px4_imu_node 要松开 /dev/ttyACM0 才轮得到预检）

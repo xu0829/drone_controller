@@ -28,13 +28,21 @@ import sys
 import time
 import math
 import threading
+from collections import deque
 
 import rospy
 from geometry_msgs.msg import PointStamped
+from nav_msgs.msg import Odometry
 from sensor_msgs.msg import Imu
+from std_msgs.msg import Bool, String
+from std_srvs.srv import SetBool, SetBoolResponse, Trigger, TriggerResponse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from imu_clock_mapper import ImuClockMapper  # noqa: E402
+from px4_mode import decode_px4_mode  # noqa: E402
+from px4_command_bridge import (Px4CommandGate, command_confirmed,
+                                select_position_target)  # noqa: E402
+from navigation_safety import valid_vins_state  # noqa: E402
 
 # ★ 必须在 import pymavlink 之前：切 MAVLink 2。理由（实测，见 VISION_UPLINK_CN.md）：
 #   102 号消息的 covariance 是【扩展字段】，MAVLink 1 压根带不出去 —— PX4 收到会补零，
@@ -111,12 +119,38 @@ class Px4ImuNode:
         self._stop = threading.Event()
         self.xy_target = None
         self.xy_target_wall = 0.0
+        self.mission_target = None
+        self.mission_target_wall = 0.0
+        self.mission_owns_target = False
         self.xy_last_send = 0.0
         self.xy_last_param_check = 0.0
         self.xy_output_enabled = False
         self.xy_start_monotonic = time.monotonic()
+        self.mode_pub = rospy.Publisher('/px4/mode', String, queue_size=5, latch=True)
+        self.armed_pub = rospy.Publisher('/px4/armed', Bool, queue_size=5, latch=True)
+        self.landed_pub = rospy.Publisher('/px4/landed', Bool, queue_size=5, latch=True)
+        self.gate = Px4CommandGate()
+        self._command_lock = threading.Lock()
+        self._command_queue = deque()
+        self._active_command = None
+        self._last_heartbeat = 0.0
+        self._landed = None
+        self._landed_wall = 0.0
+        self._vins_valid_wall = 0.0
+        self._mission_state = 'IDLE'
+        rospy.Subscriber('/offboard_mission/state', String,
+                         self._on_mission_state, queue_size=1)
+        rospy.Subscriber('/offboard_mission/active', Bool,
+                         self._on_mission_active, queue_size=1)
+        self.arm_service = rospy.Service('/px4/arm', SetBool, self._on_arm_request)
+        self.posctl_service = rospy.Service('/px4/request_posctl', Trigger,
+                                            self._on_posctl_request)
         rospy.Subscriber('/px4/xy_position_target', PointStamped,
                          self._on_xy_position_target, queue_size=1)
+        rospy.Subscriber('/px4/xy_position_target/mission', PointStamped,
+                         self._on_mission_target, queue_size=1)
+        rospy.Subscriber('/vins_estimator/odometry', Odometry,
+                         self._on_navigation_odom, queue_size=5)
 
         # 视觉上行（与 IMU 共用一条 MAVLink 连接；所有串口 I/O 都在主循环里做）
         self.uplink = None
@@ -162,6 +196,167 @@ class Px4ImuNode:
             self.xy_target = target
             self.xy_target_wall = time.monotonic()
 
+    def _on_mission_state(self, message):
+        self._mission_state = message.data
+        self.mission_owns_target = self._mission_state not in (
+            'IDLE', 'COMPLETE', 'CANCELLED', 'FAULT')
+        if self._mission_state in ('FAULT', 'CANCELLED'):
+            self.gate.cancel()
+        self.gate.set_mission_state(self._mission_state)
+        self.gate.set_mission_active(self._mission_state not in
+                                     ('IDLE', 'COMPLETE', 'CANCELLED', 'FAULT'))
+
+    def _on_mission_active(self, message):
+        self.mission_owns_target = bool(message.data)
+
+    def _on_mission_target(self, message):
+        if message.header.frame_id != 'px4_ned':
+            return
+        p = message.point
+        target = (float(p.x), float(p.y), float(p.z))
+        if not all(math.isfinite(v) for v in target):
+            return
+        self.mission_target = target
+        self.mission_target_wall = time.monotonic()
+
+    def _on_navigation_odom(self, message):
+        p = message.pose.pose.position
+        v = message.twist.twist.linear
+        stamp_age = rospy.Time.now().to_sec() - message.header.stamp.to_sec()
+        if (message.header.frame_id not in ('', 'world') or
+                message.header.stamp.is_zero() or stamp_age < -0.2 or
+                stamp_age > 0.5 or
+                not valid_vins_state((p.x, p.y, p.z), (v.x, v.y, v.z))):
+            return
+        self._vins_valid_wall = time.monotonic()
+
+    def _on_arm_request(self, request):
+        heartbeat_fresh = time.monotonic() - self._last_heartbeat <= 1.0
+        if request.data and (not self.gate.arm_allowed() or not heartbeat_fresh):
+            return SetBoolResponse(success=False,
+                                   message='ARM 仅在新鲜心跳、OFFBOARD 且任务处于 ARM_REQUEST 时允许')
+        if not request.data and (
+                self._mission_state != 'DISARM' or self._landed is not True or
+                time.monotonic() - self._landed_wall > 1.5 or
+                not heartbeat_fresh or self.gate.cancelled):
+            return SetBoolResponse(success=False,
+                                   message='DISARM 仅在任务确认落地且 landed/心跳新鲜时允许')
+        event = threading.Event()
+        item = {'kind': 'arm', 'arm': bool(request.data), 'event': event,
+                'result': False, 'message': '等待飞控确认'}
+        with self._command_lock:
+            self._command_queue.append(item)
+        if not event.wait(4.0):
+            return SetBoolResponse(success=False, message='等待 PX4 命令确认超时')
+        return SetBoolResponse(success=item['result'], message=item['message'])
+
+    def _on_posctl_request(self, _request):
+        if self.gate.mode != 'OFFBOARD':
+            return TriggerResponse(success=False, message='飞控已不在 OFFBOARD；不覆盖遥控器模式')
+        event = threading.Event()
+        item = {'kind': 'posctl', 'event': event, 'result': False,
+                'message': '等待 PX4 模式确认'}
+        with self._command_lock:
+            self._command_queue.append(item)
+        if not event.wait(3.0):
+            return TriggerResponse(success=False, message='等待 PX4 模式确认超时')
+        return TriggerResponse(success=item['result'], message=item['message'])
+
+    def _observe_heartbeat(self, msg):
+        mode = decode_px4_mode(msg.base_mode, msg.custom_mode)
+        armed = bool(int(msg.base_mode) & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+        previous_mode = self.gate.mode
+        old_armed = self.gate.armed
+        self.gate.update_mode(mode)
+        self.gate.update_armed(armed)
+        self._last_heartbeat = time.monotonic()
+        if previous_mode == 'OFFBOARD' and mode != 'OFFBOARD':
+            self._cancel_pending_arms('遥控器已退出 OFFBOARD')
+            if self._active_command is not None and self._active_command['kind'] == 'arm':
+                item = self._active_command
+                item['message'] = '遥控器已退出 OFFBOARD，取消待确认 ARM'
+                item['event'].set()
+                self._active_command = None
+        self.mode_pub.publish(String(data=mode))
+        self.armed_pub.publish(Bool(data=armed))
+        if old_armed is True and not armed:
+            self._cancel_pending_arms('遥控器或飞控已上锁')
+
+    def _cancel_pending_arms(self, reason):
+        with self._command_lock:
+            kept = deque()
+            while self._command_queue:
+                item = self._command_queue.popleft()
+                if item['kind'] == 'arm':
+                    item['message'] = reason
+                    item['event'].set()
+                else:
+                    kept.append(item)
+            self._command_queue = kept
+
+    def _tick_commands(self):
+        now = time.monotonic()
+        if self._active_command is not None:
+            item = self._active_command
+            if (item['kind'] == 'arm' and item.get('ack') ==
+                    mavutil.mavlink.MAV_RESULT_ACCEPTED and
+                    command_confirmed(item['ack'], int(bool(self.gate.armed)), item['arm'])):
+                item['result'] = True
+                item['message'] = 'PX4 心跳已确认 ' + ('ARMED' if item['arm'] else 'DISARMED')
+                item['event'].set()
+                self._active_command = None
+            elif now >= item['deadline']:
+                item['message'] = 'PX4 未在超时内确认命令'
+                item['event'].set()
+                self._active_command = None
+            elif item['kind'] == 'posctl' and self.gate.mode == 'POSCTL':
+                item['result'] = True
+                item['message'] = 'PX4 心跳已确认 POSCTL'
+                item['event'].set()
+                self._active_command = None
+            return
+        with self._command_lock:
+            if not self._command_queue:
+                return
+            item = self._command_queue.popleft()
+        if item['kind'] == 'arm' and item['arm'] and not self.gate.arm_allowed():
+            item['message'] = 'ARM 门控条件已失效'
+            item['event'].set()
+            return
+        if item['kind'] == 'arm' and not item['arm'] and (
+                self._mission_state != 'DISARM' or self._landed is not True or
+                now - self._landed_wall > 1.5 or
+                now - self._last_heartbeat > 1.0 or self.gate.cancelled):
+            item['message'] = 'DISARM 门控条件已失效'
+            item['event'].set()
+            return
+        if item['kind'] == 'posctl' and self.gate.mode != 'OFFBOARD':
+            item['message'] = '飞控已不在 OFFBOARD；未覆盖当前模式'
+            item['event'].set()
+            return
+        if self.master is None:
+            item['message'] = 'MAVLink 未连接'
+            item['event'].set()
+            return
+        if item['kind'] == 'arm':
+            self.master.mav.command_long_send(
+                self.master.target_system, self.master.target_component,
+                mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0,
+                1.0 if item['arm'] else 0.0, 0, 0, 0, 0, 0, 0)
+        else:
+            custom_mode = (3 << 16)  # PX4 POSCTL
+            self.master.mav.set_mode_send(
+                self.master.target_system,
+                mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, custom_mode)
+        item['deadline'] = now + 2.5
+        self._active_command = item
+
+    def _observe_landed(self, msg):
+        landed = int(msg.landed_state) == mavutil.mavlink.MAV_LANDED_STATE_ON_GROUND
+        self._landed = landed
+        self._landed_wall = time.monotonic()
+        self.landed_pub.publish(Bool(data=landed))
+
     def _tick_xy_position_target(self):
         """Only the serial owner sends PX4 setpoints; sending is opt-in and off by default."""
         now = time.monotonic()
@@ -174,11 +369,18 @@ class Px4ImuNode:
                               'ENABLED' if enabled else 'disabled')
         if not self.xy_output_enabled or self.master is None:
             return
+        if self.gate.cancelled:
+            return
+        if (self.mission_owns_target and
+                time.monotonic() - self._vins_valid_wall > 0.5):
+            return
         with self.lock:
-            target = self.xy_target
-            target_wall = self.xy_target_wall
-        if (target is None or now - target_wall > 0.5 or
-                now - self.xy_last_send < 0.05):
+            manual_target, manual_wall = self.xy_target, self.xy_target_wall
+        target = select_position_target(
+            self.mission_owns_target, self.mission_target,
+            now - self.mission_target_wall, manual_target,
+            now - manual_wall)
+        if target is None or now - self.xy_last_send < 0.05:
             return
         try:
             type_mask = 0b0000110111111000  # position only; ignore velocity/accel/yaw
@@ -215,6 +417,11 @@ class Px4ImuNode:
                 self.master.target_system, self.master.target_component,
                 mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, 0,
                 MSG_ID_HIGHRES_IMU, INTERVAL_US, 0, 0, 0, 0, 0)
+            self.master.mav.command_long_send(
+                self.master.target_system, self.master.target_component,
+                mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, 0,
+                mavutil.mavlink.MAVLINK_MSG_ID_EXTENDED_SYS_STATE,
+                500000, 0, 0, 0, 0, 0)
             ack = self.master.recv_match(type='COMMAND_ACK', blocking=True, timeout=1.0)
             if ack is not None and getattr(ack, 'command', None) == mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL:
                 result = getattr(ack, 'result', '?')
@@ -262,7 +469,7 @@ class Px4ImuNode:
                     time.sleep(2.0)
                     continue
 
-                types = ['HIGHRES_IMU']
+                types = ['HIGHRES_IMU', 'HEARTBEAT', 'EXTENDED_SYS_STATE', 'COMMAND_ACK']
                 if self.uplink is not None:
                     # mode=0 时 extra_types() 返回空 —— 行为与加视觉之前完全一致
                     types = types + self.uplink.extra_types()
@@ -277,11 +484,29 @@ class Px4ImuNode:
                         self.uplink.tick(self.master, self.vision_ref, time.time())
                     if self.nsh is not None:
                         self.nsh.tick(self.master)
+                    self._tick_commands()
                     self._tick_xy_position_target()
                     continue
 
                 if msg.get_type() == 'HIGHRES_IMU':
                     self.publish(msg)
+                elif msg.get_type() == 'HEARTBEAT':
+                    self._observe_heartbeat(msg)
+                    if self.uplink is not None:
+                        self.uplink.on_mavlink(msg)
+                elif msg.get_type() == 'EXTENDED_SYS_STATE':
+                    self._observe_landed(msg)
+                elif msg.get_type() == 'COMMAND_ACK':
+                    if self._active_command is not None and self._active_command['kind'] == 'arm':
+                        if msg.command == mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM:
+                            self._active_command['ack'] = msg.result
+                            if msg.result != mavutil.mavlink.MAV_RESULT_ACCEPTED:
+                                item = self._active_command
+                                item['message'] = 'PX4 拒绝 ARM/DISARM (ACK=%s)' % msg.result
+                                item['event'].set()
+                                self._active_command = None
+                    if self.uplink is not None:
+                        self.uplink.on_mavlink(msg)
                 elif msg.get_type() == 'SERIAL_CONTROL' and self.nsh is not None:
                     self.nsh.on_mavlink(msg)         # NSH 输出（只发 ROS，不阻塞）
                 elif self.uplink is not None:
@@ -289,6 +514,7 @@ class Px4ImuNode:
 
                 if self.nsh is not None:
                     self.nsh.tick(self.master)
+                self._tick_commands()
                 if self.uplink is not None:
                     self.uplink.tick(self.master, self.vision_ref, time.time())
                 self._tick_xy_position_target()

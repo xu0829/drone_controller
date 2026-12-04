@@ -52,7 +52,7 @@ rostopic pub -r 10 /drone/xy_goal geometry_msgs/PointStamped \
 
 ## PX4 output safety switch
 
-`px4_imu_node.py` is the only process that writes MAVLink. Its XY position stream is disabled by default:
+`px4_imu_node.py` is the only process that writes MAVLink. Its ROS parameter defaults to disabled. The full navigation launcher explicitly enables it so the mission can prestream a hold target:
 
 ```bash
 rosparam set /px4_imu/enable_xy_setpoint_stream false
@@ -75,3 +75,9 @@ bash /home/xu/Documents/Codex/2026-11-26/q/outputs/run_xy_px4_diag.sh
 ```
 
 The repository does not include flight logs, credentials, backup scripts, or a claim of flight-safety validation. Test actual motion only under the project's established operator procedure.
+
+## OFFBOARD 自动起降任务
+
+已新增独立任务节点 `offboard_mission.py`。完整启动脚本启动后，任务先在未解锁状态预送当前位置，不会自动切 OFFBOARD 或解锁。飞手用遥控器进入 OFFBOARD 后，再由操作者调用 `/offboard_mission/start`；任务自动解锁、相对起飞点升高 1 米、等待 `/drone/xy_goal` 水平目标、到点后下降并确认落地后上锁。
+
+遥控器可随时切出 OFFBOARD 或紧急停桨；任务退出 OFFBOARD 后停止目标流并取消，不会切回 OFFBOARD，也不会在人工上锁后重新解锁。详细话题、命令和首飞检查见 [OFFBOARD 自动起降任务中文操作说明](docs/OFFBOARD_AUTO_MISSION_CN.md)。

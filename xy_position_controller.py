@@ -15,6 +15,7 @@ from geometry_msgs.msg import (PointStamped, PoseStamped,
 from nav_msgs.msg import Odometry
 import tf
 import px4_live as P
+from navigation_safety import valid_vins_state
 
 
 class XYPositionController:
@@ -28,6 +29,7 @@ class XYPositionController:
         self.px4_yaw = None
         self.px4_wall = 0.0
         self.goal = None
+        self.goal_wall = 0.0
         self.z_hold = None
         self.px4_target = None
         self.map_anchor = None
@@ -37,6 +39,9 @@ class XYPositionController:
             "~odom_topic", "/vins_estimator/odometry")
         self.goal_topic = rospy.get_param("~goal_topic", "/drone/xy_goal")
         self.max_odom_age = float(rospy.get_param("~max_odom_age", 0.5))
+        self.max_abs_vins_position = float(
+            rospy.get_param("~max_abs_vins_position", 50.0))
+        self.max_vins_speed = float(rospy.get_param("~max_vins_speed", 10.0))
 
         self.error_pub = rospy.Publisher(
             "/drone/xy_error", Vector3Stamped, queue_size=10)
@@ -47,6 +52,8 @@ class XYPositionController:
         self.px4_target_pub = rospy.Publisher(
             "/px4/xy_position_target", PointStamped,
             queue_size=1)
+        self.goal_px4_pub = rospy.Publisher(
+            "/drone/xy_goal_px4", PointStamped, queue_size=1)
         rospy.Subscriber(self.odom_topic, Odometry, self._on_odom,
                          queue_size=20)
         rospy.Subscriber("/initialpose", PoseWithCovarianceStamped,
@@ -63,16 +70,30 @@ class XYPositionController:
     def _on_odom(self, message):
         p = message.pose.pose.position
         q = message.pose.pose.orientation
+        q_norm = math.sqrt(q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w)
+        if not math.isfinite(q_norm) or not 0.5 <= q_norm <= 1.5:
+            rospy.logwarn_throttle(5.0, "忽略无效姿态四元数的 VINS odometry")
+            return
         yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y),
                          1.0 - 2.0 * (q.y * q.y + q.z * q.z))
         values = (float(p.x), float(p.y), float(p.z), yaw)
         if not all(math.isfinite(v) for v in values):
             rospy.logwarn_throttle(5.0, "忽略非有限的 VINS odometry")
             return
+        twist = message.twist.twist.linear
+        if not valid_vins_state(
+                values[:3], (twist.x, twist.y, twist.z),
+                self.max_abs_vins_position, self.max_vins_speed):
+            rospy.logwarn_throttle(5.0, "忽略超出范围或速度不合理的 VINS odometry")
+            return
         if message.header.frame_id and message.header.frame_id != self.world_frame:
             rospy.logwarn_throttle(
                 5.0, "里程计 frame_id=%s，期望 %s；不更新控制状态",
                 message.header.frame_id, self.world_frame)
+            return
+        stamp_age = rospy.Time.now().to_sec() - message.header.stamp.to_sec()
+        if message.header.stamp.is_zero() or stamp_age < -0.2 or stamp_age > self.max_odom_age:
+            rospy.logwarn_throttle(5.0, "忽略时间戳过期的 VINS odometry")
             return
         with self.lock:
             self.current = values[:3]
@@ -83,6 +104,9 @@ class XYPositionController:
     def _on_px4_position(self, message):
         p = message.pose.position
         q = message.pose.orientation
+        q_norm = math.sqrt(q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w)
+        if not math.isfinite(q_norm) or not 0.5 <= q_norm <= 1.5:
+            return
         values = (float(p.x), float(p.y), float(p.z),
                   float(q.x), float(q.y), float(q.z), float(q.w))
         if not all(math.isfinite(v) for v in values):
@@ -159,6 +183,7 @@ class XYPositionController:
                               frame, self.world_frame)
                 return
             self.goal = (world_x, world_y)
+            self.goal_wall = time.time()
             self.z_hold = self.current[2]
             world_position = SimpleNamespace(
                 x=self.current[0], y=self.current[1], z=self.current[2])
@@ -186,6 +211,7 @@ class XYPositionController:
         with self.lock:
             current = self.current
             goal = self.goal
+            goal_wall = self.goal_wall
             z_hold = self.z_hold
             px4_target = self.px4_target
             anchor = self.map_anchor
@@ -195,7 +221,7 @@ class XYPositionController:
                     now_wall - self.px4_wall > self.max_odom_age):
                 return
             have_goal = (goal is not None and z_hold is not None and
-                         px4_target is not None)
+                         px4_target is not None and now_wall - goal_wall <= 1.0)
 
         now = rospy.Time.now()
         if anchor is not None:
@@ -234,6 +260,7 @@ class XYPositionController:
         px4_message.point.y = px4_target[1]
         px4_message.point.z = px4_target[2]
         self.px4_target_pub.publish(px4_message)
+        self.goal_px4_pub.publish(px4_message)
 
 
 def main():
