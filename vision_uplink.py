@@ -74,7 +74,7 @@ import os
 import time
 
 import rospy
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import PoseStamped, TwistStamped
 from nav_msgs.msg import Odometry
 from std_msgs.msg import String
 
@@ -306,6 +306,7 @@ class VisionUplink(object):
 
         # 飞控遥测镜像
         self.ekf_ned = None         # (x,y,z,vx,vy,vz) 来自 LOCAL_POSITION_NED
+        self.ekf_ned_stamp = rospy.Time()
         self.att_rpy = None         # (r,p,y) 弧度，来自 ATTITUDE
         self.att_t = 0.0            # 收到 ATTITUDE 的墙钟时刻
         self.att_tb_ms = 0          # ATTITUDE.time_boot_ms（飞控时间基，配对 δ 用）
@@ -375,6 +376,8 @@ class VisionUplink(object):
         rospy.Subscriber(VISUAL_ODOM_TOPIC, Odometry,
                     self._on_visual_odom, queue_size=10)
         self.pub_ned = rospy.Publisher('/px4/local_position_ned', PoseStamped, queue_size=20)
+        self.pub_velocity_ned = rospy.Publisher(
+            '/px4/local_velocity_ned', TwistStamped, queue_size=20)
         self.pub_status = rospy.Publisher('/px4/estimator_status', String, queue_size=20)
         self.pub_stext = rospy.Publisher('/px4/statustext', String, queue_size=20)
         rospy.loginfo('[vision] 已挂载：订阅 %s，镜像话题 /px4/local_position_ned、'
@@ -690,6 +693,7 @@ class VisionUplink(object):
             self._on_timesync(msg)
         elif t == 'LOCAL_POSITION_NED':
             self.ekf_ned = (msg.x, msg.y, msg.z, msg.vx, msg.vy, msg.vz)
+            self.ekf_ned_stamp = rospy.Time.now()
             self._pub_ned()
         elif t == 'ATTITUDE':
             self.att_rpy = (msg.roll, msg.pitch, msg.yaw)
@@ -799,6 +803,11 @@ class VisionUplink(object):
             m.pose.orientation.x, m.pose.orientation.y = qx, qy
             m.pose.orientation.z, m.pose.orientation.w = qz, qw
         self.pub_ned.publish(m)
+        velocity = TwistStamped()
+        velocity.header.stamp = self.ekf_ned_stamp
+        velocity.header.frame_id = 'px4_ned'
+        velocity.twist.linear.x, velocity.twist.linear.y, velocity.twist.linear.z = self.ekf_ned[3:6]
+        self.pub_velocity_ned.publish(velocity)
 
     # ------------------------------------------------------------ 飞控控制台 / 健康
     def _on_statustext(self, msg):

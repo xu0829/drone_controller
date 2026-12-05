@@ -53,6 +53,16 @@ class Px4CommandGate:
         self.cancelled = True
         self.mission_active = False
 
+    def reset_on_ground(self, landed: bool, landed_fresh: bool,
+                        heartbeat_fresh: bool) -> bool:
+        if (self.mission_state not in ('IDLE', 'PRESTREAM_HOLD', 'READY') or
+                self.mode != 'OFFBOARD' or self.armed is not False or
+                landed is not True or not landed_fresh or
+                not heartbeat_fresh):
+            return False
+        self.cancelled = False
+        return True
+
     def arm_allowed(self) -> bool:
         return (self.mission_active and not self.cancelled and
                 self.mode == "OFFBOARD" and

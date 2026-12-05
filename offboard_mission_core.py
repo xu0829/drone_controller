@@ -9,7 +9,9 @@ class OffboardMission:
     def __init__(self, climb_m=1.0, position_timeout=0.5, goal_timeout=0.5,
                  tolerance=0.18, prestream_s=1.0, stable_s=0.5,
                  landed_timeout=1.5,
-                 max_goal_distance=5.0):
+                 max_goal_distance=5.0, vertical_speed_max=0.1,
+                 vertical_decel_distance=0.3, velocity_timeout=0.5,
+                 recovery_s=4.0, final_descent_speed=0.03):
         self.climb_m = float(climb_m)
         self.position_timeout = float(position_timeout)
         self.goal_timeout = float(goal_timeout)
@@ -18,11 +20,28 @@ class OffboardMission:
         self.stable_s = float(stable_s)
         self.landed_timeout = float(landed_timeout)
         self.max_goal_distance = float(max_goal_distance)
+        self.vertical_speed_max = float(vertical_speed_max)
+        self.vertical_decel_distance = float(vertical_decel_distance)
+        # 降落末段专用速度；NED 的正 Z 表示向下。
+        self.final_descent_speed = float(final_descent_speed)
+        self.velocity_timeout = float(velocity_timeout)
+        self.recovery_s = float(recovery_s)
+        if (not math.isfinite(self.vertical_speed_max) or self.vertical_speed_max <= 0.0 or
+                not math.isfinite(self.vertical_decel_distance) or self.vertical_decel_distance <= 0.0 or
+                not math.isfinite(self.final_descent_speed) or
+                self.final_descent_speed <= 0.0 or
+                self.final_descent_speed > self.vertical_speed_max or
+                not math.isfinite(self.velocity_timeout) or self.velocity_timeout <= 0.0 or
+                not math.isfinite(self.recovery_s) or self.recovery_s <= 0.0):
+            raise ValueError('垂直速度、末段下降速度、减速距离和超时必须为正有限值，末段速度不得超过最大速度')
         self.state = 'IDLE'
         self.state_since = 0.0
         self.position = None
         self.position_time = 0.0
         self.localization_time = 0.0
+        self.vertical_velocity = None
+        self.velocity_time = 0.0
+        self.vertical_speed_target = None
         self.goal = None
         self.goal_time = 0.0
         self.accepted_goal = None
@@ -46,6 +65,12 @@ class OffboardMission:
         if localization_fresh:
             self.localization_time = float(now)
 
+    def update_velocity(self, vz, now):
+        vz = float(vz)
+        if not math.isfinite(vz):
+            return
+        self.vertical_velocity, self.velocity_time = vz, float(now)
+
     def update_goal(self, xy, now):
         if self.state != 'HOLD':
             return False
@@ -67,7 +92,8 @@ class OffboardMission:
         if (self.state != 'READY' or self.mode != 'OFFBOARD' or self.armed is not False
                 or self.landed is not True or not self._landed_fresh(now)
                 or not self._position_fresh(now)
-                or not self._localization_fresh(now)):
+                or not self._localization_fresh(now)
+                or not self._velocity_fresh(now)):
             return False, '需 READY、OFFBOARD、未解锁、已落地且定位新鲜'
         self.origin = self.position
         self.goal = None
@@ -79,6 +105,8 @@ class OffboardMission:
         return True, '任务已接受，等待 PX4 解锁确认'
 
     def command_result(self, success, now):
+        if self.state not in ('ARM_REQUEST', 'DISARM'):
+            return
         self.command_pending = False
         if not success:
             self._set_state('FAULT', now)
@@ -95,6 +123,20 @@ class OffboardMission:
         now = float(now)
         actions = []
         target = None
+        self.vertical_speed_target = None
+        if self.state in ('CANCELLED', 'FAULT', 'COMPLETE'):
+            if (now - self.state_since >= self.recovery_s and
+                    self.mode == 'OFFBOARD' and self.armed is False and
+                    self.landed is True and self._landed_fresh(now) and
+                    self._position_fresh(now) and
+                    self._localization_fresh(now) and
+                    self._velocity_fresh(now)):
+                self.cancelled = False
+                self.posctl_requested = False
+                self.origin = self.takeoff = self.landing = None
+                self.goal = self.accepted_goal = None
+                self._stable_since.clear()
+                self._set_state('IDLE', now)
         if self.state == 'IDLE' and self._position_fresh(now) and self._localization_fresh(now):
             self._set_state('PRESTREAM_HOLD', now)
         if self.state == 'PRESTREAM_HOLD':
@@ -125,6 +167,10 @@ class OffboardMission:
                 if not self._position_fresh(now) or not self._localization_fresh(now):
                     self._failsafe(now, actions)
                     return None, actions
+                if (self.state in ('TAKEOFF', 'DESCEND') and
+                        not self._velocity_fresh(now)):
+                    self._failsafe(now, actions)
+                    return None, actions
                 if self.armed is False and self.state not in ('ARM_REQUEST', 'DISARM'):
                     self._set_state('CANCELLED', now)
                     self.cancelled = True
@@ -136,6 +182,7 @@ class OffboardMission:
                     self.command_pending = True
             elif self.state == 'TAKEOFF':
                 target = self.takeoff
+                self.vertical_speed_target = self._vertical_speed_for(target[2])
                 if self._stable('takeoff', self._near(self.position, self.takeoff), now):
                     self._set_state('HOLD', now)
             elif self.state == 'HOLD':
@@ -159,6 +206,10 @@ class OffboardMission:
                     self._set_state('DESCEND', now)
             elif self.state == 'DESCEND':
                 target = self.landing
+                # PX4 已确认落地时立即停止下压；其余情况继续缓降，不让里程计高度把速度减到零。
+                landed_reported = self.landed is True and self._landed_fresh(now)
+                self.vertical_speed_target = (0.0 if landed_reported else
+                                              self._descent_speed_for(target[2]))
                 landed = (self.landed is True and self._landed_fresh(now) and
                           self._near(self.position, self.landing))
                 if self._stable('landing', landed, now):
@@ -190,6 +241,22 @@ class OffboardMission:
 
     def _landed_fresh(self, now):
         return now - self.landed_time <= self.landed_timeout
+
+    def _velocity_fresh(self, now):
+        return (self.vertical_velocity is not None and
+                now - self.velocity_time <= self.velocity_timeout)
+
+    def _vertical_speed_for(self, target_z):
+        remaining = float(target_z) - self.position[2]
+        magnitude = min(self.vertical_speed_max,
+                        abs(remaining) / self.vertical_decel_distance * self.vertical_speed_max)
+        return math.copysign(magnitude, remaining) if magnitude > 0.0 else 0.0
+
+    def _descent_speed_for(self, target_z):
+        # 参考高度只用于切换速度；越过参考高度后仍保持向下的末段速度。
+        remaining = float(target_z) - self.position[2]
+        return (self.vertical_speed_max if remaining > self.vertical_decel_distance
+                else self.final_descent_speed)
 
     def _near(self, a, b):
         return a is not None and math.sqrt(sum((x-y)**2 for x, y in zip(a, b))) <= self.tolerance

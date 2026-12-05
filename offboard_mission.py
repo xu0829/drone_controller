@@ -5,7 +5,7 @@ import threading
 import time
 
 import rospy
-from geometry_msgs.msg import PointStamped, PoseStamped
+from geometry_msgs.msg import PointStamped, PoseStamped, TwistStamped
 from nav_msgs.msg import Odometry
 from std_msgs.msg import Bool, String
 from std_srvs.srv import SetBool, Trigger, TriggerResponse
@@ -23,7 +23,13 @@ class OffboardMissionNode:
             tolerance=rospy.get_param('~position_tolerance', 0.18),
             prestream_s=rospy.get_param('~prestream_s', 1.0),
             stable_s=rospy.get_param('~stable_s', 0.5),
-            max_goal_distance=rospy.get_param('~max_goal_distance', 5.0))
+            max_goal_distance=rospy.get_param('~max_goal_distance', 5.0),
+            vertical_speed_max=rospy.get_param('~vertical_speed_max', 0.1),
+            vertical_decel_distance=rospy.get_param('~vertical_decel_distance', 0.3),
+            # 降落最后 0.3 m 的持续缓降速度，单位 m/s。
+            final_descent_speed=rospy.get_param('~final_descent_speed', 0.03),
+            velocity_timeout=rospy.get_param('~velocity_timeout', 0.5),
+            recovery_s=rospy.get_param('~recovery_s', 4.0))
         self.position_wall = 0.0
         self.odom_wall = 0.0
         self.command_queue = queue.Queue()
@@ -36,6 +42,8 @@ class OffboardMissionNode:
         self.mode = 'OTHER'
         self.target_pub = rospy.Publisher(
             '/px4/xy_position_target/mission', PointStamped, queue_size=1)
+        self.vertical_velocity_pub = rospy.Publisher(
+            '/px4/mission_vertical_velocity', TwistStamped, queue_size=1)
         self.active_pub = rospy.Publisher('/offboard_mission/active', Bool,
                                           queue_size=1, latch=True)
         self.state_pub = rospy.Publisher('/offboard_mission/state', String,
@@ -44,6 +52,8 @@ class OffboardMissionNode:
                                           queue_size=1, latch=True)
         rospy.Subscriber('/px4/local_position_ned', PoseStamped,
                          self._on_position, queue_size=10)
+        rospy.Subscriber('/px4/local_velocity_ned', TwistStamped,
+                         self._on_velocity, queue_size=10)
         rospy.Subscriber('/vins_estimator/odometry', Odometry,
                          self._on_odom, queue_size=10)
         rospy.Subscriber('/drone/xy_goal_px4', PointStamped,
@@ -70,6 +80,14 @@ class OffboardMissionNode:
         self.position_wall = now
         self.mission.update_position((p.x, p.y, p.z), now,
                                      localization_fresh=(now - self.odom_wall <= 0.5))
+
+    def _on_velocity(self, message):
+        if message.header.frame_id != 'px4_ned':
+            return
+        stamp_age = rospy.Time.now().to_sec() - message.header.stamp.to_sec()
+        if message.header.stamp.is_zero() or stamp_age < -0.2 or stamp_age > 0.5:
+            return
+        self.mission.update_velocity(message.twist.linear.z, time.monotonic())
 
     def _on_odom(self, message):
         p = message.pose.pose.position
@@ -102,7 +120,7 @@ class OffboardMissionNode:
         self.mission.mode = self.mode
         if (self.mission.state == 'READY' and previous == 'OFFBOARD' and
                 self.mode != 'OFFBOARD'):
-            self.mission.state = 'CANCELLED'
+            self.mission._set_state('CANCELLED', time.monotonic())
             self.mission.cancelled = True
 
     def _on_armed(self, message):
@@ -166,7 +184,7 @@ class OffboardMissionNode:
         if self.mission.position is not None:
             self.mission.localization_time = self.odom_wall
         target, actions = self.mission.tick(now)
-        detail = ('等待新鲜且合理的 PX4/VINS 位置'
+        detail = ('等待新鲜且合理的 PX4 位置/速度及 VINS 位置'
                   if self.mission.state == 'IDLE' else '')
         self._publish_state(detail)
         if target is not None:
@@ -175,6 +193,13 @@ class OffboardMissionNode:
             msg.header.frame_id = 'px4_ned'
             msg.point.x, msg.point.y, msg.point.z = target
             self.target_pub.publish(msg)
+        if (self.mission.state in ('TAKEOFF', 'DESCEND') and
+                self.mission.vertical_speed_target is not None):
+            velocity = TwistStamped()
+            velocity.header.stamp = rospy.Time.now()
+            velocity.header.frame_id = 'px4_ned'
+            velocity.twist.linear.z = self.mission.vertical_speed_target
+            self.vertical_velocity_pub.publish(velocity)
         for action in actions:
             self.command_queue.put(action)
 

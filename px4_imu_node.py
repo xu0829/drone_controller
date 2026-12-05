@@ -31,7 +31,7 @@ import threading
 from collections import deque
 
 import rospy
-from geometry_msgs.msg import PointStamped
+from geometry_msgs.msg import PointStamped, TwistStamped
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import Imu
 from std_msgs.msg import Bool, String
@@ -121,6 +121,10 @@ class Px4ImuNode:
         self.xy_target_wall = 0.0
         self.mission_target = None
         self.mission_target_wall = 0.0
+        self.mission_vertical_velocity = None
+        self.mission_vertical_velocity_wall = 0.0
+        self.mission_vertical_speed_max = float(
+            rospy.get_param('~mission_vertical_speed_max', 0.1))
         self.mission_owns_target = False
         self.xy_last_send = 0.0
         self.xy_last_param_check = 0.0
@@ -149,6 +153,8 @@ class Px4ImuNode:
                          self._on_xy_position_target, queue_size=1)
         rospy.Subscriber('/px4/xy_position_target/mission', PointStamped,
                          self._on_mission_target, queue_size=1)
+        rospy.Subscriber('/px4/mission_vertical_velocity', TwistStamped,
+                         self._on_mission_vertical_velocity, queue_size=1)
         rospy.Subscriber('/vins_estimator/odometry', Odometry,
                          self._on_navigation_odom, queue_size=5)
 
@@ -198,16 +204,44 @@ class Px4ImuNode:
 
     def _on_mission_state(self, message):
         self._mission_state = message.data
+        if self._mission_state not in ('TAKEOFF', 'DESCEND'):
+            self.mission_vertical_velocity = None
+            self.mission_vertical_velocity_wall = 0.0
         self.mission_owns_target = self._mission_state not in (
             'IDLE', 'COMPLETE', 'CANCELLED', 'FAULT')
         if self._mission_state in ('FAULT', 'CANCELLED'):
             self.gate.cancel()
         self.gate.set_mission_state(self._mission_state)
+        now = time.monotonic()
+        if self.gate.cancelled and self.gate.reset_on_ground(
+                self._landed, now - self._landed_wall <= 1.5,
+                now - self._last_heartbeat <= 1.0):
+            rospy.loginfo('落地且未解锁，PX4 命令门控已恢复；等待显式启动任务')
         self.gate.set_mission_active(self._mission_state not in
                                      ('IDLE', 'COMPLETE', 'CANCELLED', 'FAULT'))
 
     def _on_mission_active(self, message):
         self.mission_owns_target = bool(message.data)
+
+    def _on_mission_vertical_velocity(self, message):
+        if message.header.frame_id != 'px4_ned':
+            self.mission_vertical_velocity = None
+            self.mission_vertical_velocity_wall = 0.0
+            return
+        stamp_age = rospy.Time.now().to_sec() - message.header.stamp.to_sec()
+        if message.header.stamp.is_zero() or stamp_age < -0.2 or stamp_age > 0.5:
+            self.mission_vertical_velocity = None
+            self.mission_vertical_velocity_wall = 0.0
+            return
+        vz = float(message.twist.linear.z)
+        if not math.isfinite(vz) or abs(vz) > self.mission_vertical_speed_max + 1e-6:
+            rospy.logwarn_throttle(5.0, '忽略无效或超过 %.3f m/s 的任务 Z 速度目标',
+                                   self.mission_vertical_speed_max)
+            self.mission_vertical_velocity = None
+            self.mission_vertical_velocity_wall = 0.0
+            return
+        self.mission_vertical_velocity = vz
+        self.mission_vertical_velocity_wall = time.monotonic()
 
     def _on_mission_target(self, message):
         if message.header.frame_id != 'px4_ned':
@@ -383,13 +417,27 @@ class Px4ImuNode:
         if target is None or now - self.xy_last_send < 0.05:
             return
         try:
-            type_mask = 0b0000110111111000  # position only; ignore velocity/accel/yaw
+            mixed_vertical = (self.mission_owns_target and
+                             self._mission_state in ('TAKEOFF', 'DESCEND'))
+            if mixed_vertical:
+                if (self.mission_vertical_velocity is None or
+                        now - self.mission_vertical_velocity_wall > 0.5):
+                    return
+                # Keep XY position control, ignore Z position, and enable only Z velocity.
+                type_mask = 0b0000110111011100
+                vx = vy = 0.0
+                vz = self.mission_vertical_velocity
+                z = 0.0  # ignored by type_mask
+            else:
+                type_mask = 0b0000110111111000  # position only
+                vx = vy = vz = 0.0
+                z = target[2]
             self.master.mav.set_position_target_local_ned_send(
                 int((now - self.xy_start_monotonic) * 1000.0) & 0xFFFFFFFF,
                 self.master.target_system, self.master.target_component,
                 mavutil.mavlink.MAV_FRAME_LOCAL_NED, type_mask,
-                target[0], target[1], target[2],
-                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+                target[0], target[1], z,
+                vx, vy, vz, 0.0, 0.0, 0.0, 0.0, 0.0)
             self.xy_last_send = now
         except Exception as e:  # noqa: BLE001
             rospy.logwarn_throttle(5.0, '发送 PX4 XY 位置目标失败: %s', e)

@@ -80,4 +80,6 @@ The repository does not include flight logs, credentials, backup scripts, or a c
 
 已新增独立任务节点 `offboard_mission.py`。完整启动脚本启动后，任务先在未解锁状态预送当前位置，不会自动切 OFFBOARD 或解锁。飞手用遥控器进入 OFFBOARD 后，再由操作者调用 `/offboard_mission/start`；任务自动解锁、相对起飞点升高 1 米、等待 `/drone/xy_goal` 水平目标、到点后下降并确认落地后上锁。
 
+任务的垂直控制使用 PX4 实测 NED 速度反馈：起飞目标速度最高 `0.1 m/s`，下降距起飞参考高度最后 `0.3 m` 时持续发送 `+0.03 m/s` 的 z 轴速度目标，直到飞控报告落地；该高度不会触发空中停桨。
+
 遥控器可随时切出 OFFBOARD 或紧急停桨；任务退出 OFFBOARD 后停止目标流并取消，不会切回 OFFBOARD，也不会在人工上锁后重新解锁。详细话题、命令和首飞检查见 [OFFBOARD 自动起降任务中文操作说明](docs/OFFBOARD_AUTO_MISSION_CN.md)。

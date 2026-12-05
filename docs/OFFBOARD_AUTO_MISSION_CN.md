@@ -6,7 +6,7 @@
 
 操作者先用遥控器切入 OFFBOARD，再显式调用 `/offboard_mission/start`。程序确认 OFFBOARD、PX4 位置与 VINS 定位新鲜、飞控未解锁且报告已落地后，才请求自动解锁。
 
-任务以 PX4 局部 NED 坐标记录起飞点 `(n0,e0,d0)`，上升目标为 `(n0,e0,d0-1.0)`，即相对起飞点上升 1 米。地图目标只使用转换后的水平 `n/e`，地图 `z` 不参与定高。到达目标水平位置后，任务在目标点垂直下降到起飞参考高度 `d0`；PX4 确认已落地且位置位于目标点附近后，程序请求自动上锁。此高度设定假设降落区域与起飞点地面高度接近；地面高差较大时不要启动任务。
+任务以 PX4 局部 NED 坐标记录起飞点 `(n0,e0,d0)`，上升目标为 `(n0,e0,d0-1.0)`，即相对起飞点上升 1 米。地图目标只使用转换后的水平 `n/e`，地图 `z` 不参与定高。起飞时 z 轴速度目标最高为 `-0.1 m/s`；到达水平目标后，距起飞参考高度大于 `0.3 m` 时下降速度目标为 `+0.1 m/s`，进入最后 `0.3 m` 后持续发送 `+0.03 m/s`。NED 的正 z 表示向下。PX4 报告落地后 z 速度目标改为零；落地且位置位于目标点附近持续满足条件后，程序请求自动上锁。这里的 `0.3 m` 是切换缓降速度的高度，程序不会在空中停桨。参考高度假设降落区域与起飞点地面高度接近；地面高差较大时不要启动任务。
 
 遥控器始终掌握模式开关和紧急停桨：
 
@@ -14,7 +14,7 @@
 - 定位或位置数据过期且仍处于 OFFBOARD：停止发设定值并请求 POSCTL；如果 PX4 串口链路中断，则由 PX4 自身 Offboard loss failsafe 处理。
 - VINS 位置超出默认 ±50 米或速度超过 10 米/秒：视为定位异常，阻止任务启动并拒绝用该里程计计算导航目标。
 - 遥控器紧急 DISARM：任务取消并锁存，程序不自动重新解锁。请使用飞控已配置且已验证的遥控器紧急停桨开关。
-- 任务故障后需要重新开始时，先确认飞控与定位安全，再重启任务节点和 `px4_imu_node.py`（串口命令门控会锁存取消状态）；不得在故障原因未排除时重复启动。正常 `COMPLETE` 会解除任务目标所有权，不会锁住手动目标通道。
+- 任务故障或紧急停桨后不会自动解锁。飞控确认落地且未解锁、位置与速度反馈恢复新鲜并处于 OFFBOARD 后，任务约 4 秒后恢复到待命；再次起飞仍须操作者重新调用 `/offboard_mission/start`。不得在故障原因未排除时重复启动。
 
 ## 启动与操作
 
@@ -24,6 +24,7 @@
 rostopic echo -n 1 /px4/mode
 rostopic echo -n 1 /px4/armed
 rostopic echo -n 1 /px4/landed
+rostopic echo -n 1 /px4/local_velocity_ned
 rostopic echo -n 1 /offboard_mission/state
 rostopic hz /px4/xy_position_target/mission
 ```
@@ -53,6 +54,8 @@ rostopic pub -r 10 /drone/xy_goal geometry_msgs/PointStamped \
 | `/px4/armed` | PX4 解锁状态 |
 | `/px4/landed` | PX4 landed 状态 |
 | `/px4/local_position_ned` | PX4 NED 局部位置 |
+| `/px4/local_velocity_ned` | 飞控实测 NED 速度，`linear.z > 0` 表示下降 |
+| `/px4/mission_vertical_velocity` | 自动任务的 z 轴速度目标，起飞和下降阶段发送 |
 | `/drone/xy_goal_px4` | 地图/世界目标转换后的 PX4 NED 候选点 |
 | `/px4/xy_position_target/mission` | 自动任务目标，过期时不回退到手动目标 |
 | `/offboard_mission/state` | 任务状态 |
